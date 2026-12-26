@@ -17,9 +17,11 @@ extension Effect where Action: Sendable {
       }
     case let .run(priority, operation):
       return AsyncStream { continuation in
-        let task = Task(priority: priority) {
-          await operation(Send { action in continuation.yield(action) })
-          continuation.finish()
+        let task = EffectOrder.startLater {
+          Task(priority: priority) {
+            await operation(Send { action in continuation.yield(action) })
+            continuation.finish()
+          }
         }
         continuation.onTermination = { _ in task.cancel() }
       }

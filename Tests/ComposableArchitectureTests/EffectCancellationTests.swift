@@ -330,6 +330,26 @@ final class EffectCancellationTests: BaseTCATestCase {
       )
     }
 
+    func testReplaceableEffectsCleanUp() async {
+      let id = UUID()
+
+      await withMainSerialExecutor {
+        let replaced = Task {
+          let effect = Effect<Int>.run { _ in try await Task.never() }.cancellable(id: id)
+          for await _ in effect.actions {}
+        }
+        await Task.megaYield()
+        XCTAssertEqual(_replaceableEffects.exists(at: id), true)
+
+        let effect = Effect<Int>.run { _ in }.cancellable(id: id, cancelInFlight: true)
+        for await _ in effect.actions {}
+        await replaced.value
+        await Task.megaYield()
+      }
+
+      XCTAssertEqual(_replaceableEffects.exists(at: id), false)
+    }
+
     func testConcurrentCancels() {
       let queues = [
         DispatchQueue.main,
