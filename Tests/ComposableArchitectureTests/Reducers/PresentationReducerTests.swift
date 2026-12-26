@@ -3,6 +3,33 @@ import XCTest
 
 @available(*, deprecated, message: "TODO: Update to use case pathable syntax with Swift 5.9")
 final class PresentationReducerTests: BaseTCATestCase {
+  func testDismissReadsTheDestinationIDAfterTheParentRuns() {
+    final class Box { var id = 0 }
+    struct Child: Reducer {
+      struct State: Identifiable {
+        let box: Box
+        var id: Int { self.box.id }
+      }
+      enum Action {}
+      func reduce(into state: inout State, action: Action) -> Effect<Action> {}
+    }
+    struct Parent: Reducer {
+      struct State { @PresentationState var child: Child.State? }
+      enum Action { case child(PresentationAction<Child.Action>) }
+      var body: some Reducer<State, Action> {
+        Reduce { state, _ in
+          state.child?.box.id += 1
+          return .none
+        }
+        .ifLet(\.$child, action: /Action.child) { Child() }
+      }
+    }
+
+    var state = Parent.State(child: Child.State(box: Box()))
+    _ = Parent().reduce(into: &state, action: .child(.dismiss))
+    XCTAssertNil(state.child)
+  }
+
   func testPresentationStateSubscriptCase() {
     enum Child: Equatable {
       case int(Int)

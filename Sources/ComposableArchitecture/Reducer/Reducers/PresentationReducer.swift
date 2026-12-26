@@ -600,10 +600,12 @@ public struct _PresentationReducer<Base: Reducer, Destination: Reducer>: Reducer
     let baseEffects: Effect<Base.Action>
 
     switch self.route(initialPresentationState, action) {
-    case let .dismiss(destinationNavigationIDPath):
+    case .dismiss:
       destinationEffects = .none
       baseEffects = self.base.reduce(into: &state, action: action)
-      if destinationNavigationIDPath == self.presentedNavigationIDPath(in: state) {
+      if self.presentedNavigationIDPath(initialPresentationState)
+        == self.presentedNavigationIDPath(state[keyPath: self.toPresentationState])
+      {
         self.clear(&state)
       }
 
@@ -613,7 +615,8 @@ public struct _PresentationReducer<Base: Reducer, Destination: Reducer>: Reducer
       )
       baseEffects = self.base.reduce(into: &state, action: action)
       if self.dismissesEphemeral(initialPresentationState, action),
-        destinationNavigationIDPath == self.presentedNavigationIDPath(in: state)
+        destinationNavigationIDPath
+          == self.presentedNavigationIDPath(state[keyPath: self.toPresentationState])
       {
         self.clear(&state)
       }
@@ -638,7 +641,7 @@ public struct _PresentationReducer<Base: Reducer, Destination: Reducer>: Reducer
 
   private enum Route {
     case base
-    case dismiss(NavigationIDPath)
+    case dismiss
     case missing
     case presented(NavigationIDPath)
   }
@@ -652,7 +655,7 @@ public struct _PresentationReducer<Base: Reducer, Destination: Reducer>: Reducer
     guard let destinationState = presentationState.wrappedValue
     else { return .missing }
     switch presentationAction {
-    case .dismiss: return .dismiss(self.navigationIDPath(for: destinationState))
+    case .dismiss: return .dismiss
     case .presented: return .presented(self.navigationIDPath(for: destinationState))
     }
   }
@@ -692,8 +695,10 @@ public struct _PresentationReducer<Base: Reducer, Destination: Reducer>: Reducer
   }
 
   @inline(never)
-  private func presentedNavigationIDPath(in state: Base.State) -> NavigationIDPath? {
-    state[keyPath: self.toPresentationState].wrappedValue.map(self.navigationIDPath(for:))
+  private func presentedNavigationIDPath(
+    _ presentationState: PresentationState<Destination.State>
+  ) -> NavigationIDPath? {
+    presentationState.wrappedValue.map(self.navigationIDPath(for:))
   }
 
   @inline(never)
