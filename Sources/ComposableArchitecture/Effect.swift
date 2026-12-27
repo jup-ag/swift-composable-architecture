@@ -334,10 +334,12 @@ extension Effect {
           } else {
             await lhsOperation(send)
           }
-          if let rhsPriority {
-            await Task(priority: rhsPriority) { await rhsOperation(send) }.cancellableValue
-          } else {
-            await rhsOperation(send)
+          await EffectOrder.current.withValue(EffectOrder.later) {
+            if let rhsPriority {
+              await Task(priority: rhsPriority) { await rhsOperation(send) }.cancellableValue
+            } else {
+              await rhsOperation(send)
+            }
           }
         }
       )

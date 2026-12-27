@@ -60,7 +60,7 @@ public final class RootStore {
         case let .publisher(publisher):
           var didComplete = false
           let boxedTask = Box<Task<Void, Never>?>(wrappedValue: nil)
-          let effectCancellable = withEscapedDependencies { continuation in
+          let effectCancellable = EffectOrder.startNext { continuation in
             publisher
               .receive(on: UIScheduler.shared)
               .handleEvents(receiveCancel: { [weak self] in self?.effectCancellables[uuid] = nil })
@@ -93,7 +93,7 @@ public final class RootStore {
             }
           }
         case let .run(priority, operation):
-          withEscapedDependencies { continuation in
+          EffectOrder.startNext { continuation in
             let task = Task(priority: priority) { @MainActor [weak self] in
               let isCompleted = LockIsolated(false)
               defer { isCompleted.setValue(true) }

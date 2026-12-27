@@ -756,7 +756,7 @@ extension Effect {
     withDependencies {
       $0.navigationIDPath = navigationIDPath
     } operation: {
-      self.cancellable(id: id, cancelInFlight: cancelInFlight)
+      self.cancellable(id: id, cancelInFlight: cancelInFlight, isReplaceable: false)
     }
   }
   internal static func _cancel(

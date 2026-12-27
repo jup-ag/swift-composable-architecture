@@ -34,6 +34,14 @@ extension Effect {
   ///     canceled before starting this new one.
   /// - Returns: A new effect that is capable of being canceled by an identifier.
   public func cancellable(id: some Hashable & Sendable, cancelInFlight: Bool = false) -> Self {
+    self.cancellable(id: id, cancelInFlight: cancelInFlight, isReplaceable: true)
+  }
+
+  func cancellable(
+    id: some Hashable & Sendable,
+    cancelInFlight: Bool,
+    isReplaceable: Bool
+  ) -> Self {
     @Dependency(\.navigationIDPath) var navigationIDPath
 
     switch self.operation {
@@ -51,7 +59,7 @@ extension Effect {
               > in
             _cancellationCancellables.withValue {
               if cancelInFlight {
-                $0.cancel(id: id, path: navigationIDPath)
+                $0.replace(id: id, path: navigationIDPath)
               }
 
               let cancellationSubject = PassthroughSubject<Void, Never>()
@@ -83,12 +91,21 @@ extension Effect {
         )
       )
     case let .run(priority, operation):
+      let effect =
+        isReplaceable
+        ? ReplaceableEffect(id: id, path: DependencyValues._current.navigationIDPath) : nil
       return withEscapedDependencies { continuation in
         return Self(
           operation: .run(priority) { send in
             await continuation.yield {
-              await withTaskCancellation(id: id, cancelInFlight: cancelInFlight) {
-                await operation(send)
+              if let effect {
+                await effect.run(cancelInFlight: cancelInFlight) {
+                  await operation(send)
+                }
+              } else {
+                await withTaskCancellation(id: id, cancelInFlight: cancelInFlight) {
+                  await operation(send)
+                }
               }
             }
           }
@@ -176,7 +193,7 @@ extension Effect {
       _cancellationCancellables
       .withValue {
         if cancelInFlight {
-          $0.cancel(id: id, path: navigationIDPath)
+          $0.replace(id: id, path: navigationIDPath)
         }
         let task = Task { try await operation() }
         let cancellable = AnyCancellable { task.cancel() }
@@ -207,7 +224,7 @@ extension Effect {
       _cancellationCancellables
       .withValue {
         if cancelInFlight {
-          $0.cancel(id: id, path: navigationIDPath)
+          $0.replace(id: id, path: navigationIDPath)
         }
         let task = Task { try await operation() }
         let cancellable = AnyCancellable { task.cancel() }
@@ -282,7 +299,7 @@ extension Result: _ErrorMechanism {}
 
 @_spi(Internals)
 public class CancellablesCollection {
-  var storage: [_CancelID: Set<AnyCancellable>] = [:]
+  var storage: [_CancelID: [AnyCancellable: Int]] = [:]
 
   func insert(
     _ cancellable: AnyCancellable,
@@ -291,7 +308,7 @@ public class CancellablesCollection {
   ) {
     for navigationIDPath in path.prefixes {
       let cancelID = _CancelID(id: id, navigationIDPath: navigationIDPath)
-      self.storage[cancelID, default: []].insert(cancellable)
+      self.storage[cancelID, default: [:]][cancellable] = EffectOrder.current.get() ?? 0
     }
   }
 
@@ -302,20 +319,31 @@ public class CancellablesCollection {
   ) {
     for navigationIDPath in path.prefixes {
       let cancelID = _CancelID(id: id, navigationIDPath: navigationIDPath)
-      self.storage[cancelID]?.remove(cancellable)
+      self.storage[cancelID]?[cancellable] = nil
       if self.storage[cancelID]?.isEmpty == true {
         self.storage[cancelID] = nil
       }
     }
   }
 
+  func replace(
+    id: some Hashable,
+    path: NavigationIDPath,
+    upTo number: Int = .max
+  ) {
+    _replaceableEffects.replace(at: _CancelID(id: id, navigationIDPath: path))
+    self.cancel(id: id, path: path, upTo: number)
+  }
+
   func cancel(
     id: some Hashable,
-    path: NavigationIDPath
+    path: NavigationIDPath,
+    upTo number: Int = .max
   ) {
     let cancelID = _CancelID(id: id, navigationIDPath: path)
-    self.storage[cancelID]?.forEach { $0.cancel() }
-    self.storage[cancelID] = nil
+    let newer = self.storage[cancelID]?.filter { $0.value > number }
+    self.storage[cancelID]?.filter { $0.value <= number }.keys.forEach { $0.cancel() }
+    self.storage[cancelID] = newer?.isEmpty == false ? newer : nil
   }
 
   func exists(
