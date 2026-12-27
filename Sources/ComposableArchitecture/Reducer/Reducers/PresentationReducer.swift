@@ -71,6 +71,17 @@ public struct PresentationState<State> {
         self.storage.state = newValue
       }
     }
+    _modify {
+      if !isKnownUniquelyReferenced(&self.storage) {
+        self.storage = Self.copy(of: self.storage)
+      }
+      yield &self.storage.state
+    }
+  }
+
+  @inline(never)
+  private static func copy(of storage: Storage) -> Storage {
+    Storage(state: storage.state)
   }
 
   public var projectedValue: Self {
@@ -585,79 +596,152 @@ public struct _PresentationReducer<Base: Reducer, Destination: Reducer>: Reducer
 
   public func reduce(into state: inout Base.State, action: Base.Action) -> Effect<Base.Action> {
     let initialPresentationState = state[keyPath: self.toPresentationState]
-    let presentationAction = self.toPresentationAction.extract(from: action)
-
     let destinationEffects: Effect<Base.Action>
     let baseEffects: Effect<Base.Action>
 
-    switch (initialPresentationState.wrappedValue, presentationAction) {
-    case let (.some(destinationState), .some(.dismiss)):
+    switch self.route(initialPresentationState, action) {
+    case .dismiss:
       destinationEffects = .none
       baseEffects = self.base.reduce(into: &state, action: action)
-      if self.navigationIDPath(for: destinationState)
-        == state[keyPath: self.toPresentationState].wrappedValue.map(self.navigationIDPath(for:))
+      if self.presentedNavigationIDPath(initialPresentationState)
+        == self.presentedNavigationIDPath(state[keyPath: self.toPresentationState])
       {
-        state[keyPath: self.toPresentationState].wrappedValue = nil
+        self.clear(&state)
       }
 
-    case let (.some(destinationState), .some(.presented(destinationAction))):
-      let destinationNavigationIDPath = self.navigationIDPath(for: destinationState)
-      destinationEffects = self.destination
-        .dependency(
-          \.dismiss,
-          DismissEffect { @MainActor in
-            Task._cancel(id: PresentationDismissID(), navigationID: destinationNavigationIDPath)
-          }
-        )
-        .dependency(\.navigationIDPath, destinationNavigationIDPath)
-        .reduce(
-          into: &state[keyPath: self.toPresentationState].wrappedValue!, action: destinationAction
-        )
-        .map { [toPresentationAction] in toPresentationAction.embed(.presented($0)) }
-        ._cancellable(navigationIDPath: destinationNavigationIDPath)
-      baseEffects = self.base.reduce(into: &state, action: action)
-      if let ephemeralType = ephemeralType(of: destinationState),
-        destinationNavigationIDPath
-          == state[keyPath: self.toPresentationState].wrappedValue.map(self.navigationIDPath(for:)),
-        ephemeralType.canSend(destinationAction)
-      {
-        state[keyPath: self.toPresentationState].wrappedValue = nil
-      }
-
-    case (.none, .none), (.some, .none):
-      destinationEffects = .none
-      baseEffects = self.base.reduce(into: &state, action: action)
-
-    case (.none, .some):
-      reportIssue(
-        """
-        An "ifLet" at "\(self.fileID):\(self.line)" received a presentation action when \
-        destination state was absent. …
-
-          Action:
-            \(debugCaseOutput(action))
-
-        This is generally considered an application logic error, and can happen for a few \
-        reasons:
-
-        • A parent reducer set destination state to "nil" before this reducer ran. This reducer \
-        must run before any other reducer sets destination state to "nil". This ensures that \
-        destination reducers can handle their actions while their state is still present.
-
-        • This action was sent to the store while destination state was "nil". Make sure that \
-        actions for this reducer can only be sent from a store when state is present, or \
-        from effects that start from this reducer. In SwiftUI applications, use a Composable \
-        Architecture view modifier like "sheet(store:…)".
-        """,
-        fileID: fileID,
-        filePath: filePath,
-        line: line,
-        column: column
+    case let .presented(destinationNavigationIDPath):
+      destinationEffects = self.reduceDestination(
+        into: &state, action: action, navigationIDPath: destinationNavigationIDPath
       )
+      baseEffects = self.base.reduce(into: &state, action: action)
+      if self.dismissesEphemeral(initialPresentationState, action),
+        destinationNavigationIDPath
+          == self.presentedNavigationIDPath(state[keyPath: self.toPresentationState])
+      {
+        self.clear(&state)
+      }
+
+    case .base:
+      destinationEffects = .none
+      baseEffects = self.base.reduce(into: &state, action: action)
+
+    case .missing:
+      self.reportMissing(action)
       destinationEffects = .none
       baseEffects = self.base.reduce(into: &state, action: action)
     }
 
+    return self.finish(
+      into: &state,
+      initialPresentationState: initialPresentationState,
+      destinationEffects: destinationEffects,
+      baseEffects: baseEffects
+    )
+  }
+
+  private enum Route {
+    case base
+    case dismiss
+    case missing
+    case presented(NavigationIDPath)
+  }
+
+  @inline(never)
+  private func route(
+    _ presentationState: PresentationState<Destination.State>, _ action: Base.Action
+  ) -> Route {
+    guard let presentationAction = self.toPresentationAction.extract(from: action)
+    else { return .base }
+    guard let destinationState = presentationState.wrappedValue
+    else { return .missing }
+    switch presentationAction {
+    case .dismiss: return .dismiss
+    case .presented: return .presented(self.navigationIDPath(for: destinationState))
+    }
+  }
+
+  @inline(never)
+  private func reduceDestination(
+    into state: inout Base.State, action: Base.Action, navigationIDPath: NavigationIDPath
+  ) -> Effect<Base.Action> {
+    guard
+      case let .some(.presented(destinationAction)) = self.toPresentationAction.extract(from: action)
+    else { return .none }
+    return self.destination
+      .dependency(
+        \.dismiss,
+        DismissEffect { @MainActor in
+          Task._cancel(id: PresentationDismissID(), navigationID: navigationIDPath)
+        }
+      )
+      .dependency(\.navigationIDPath, navigationIDPath)
+      .reduce(
+        into: &state[keyPath: self.toPresentationState].wrappedValue!, action: destinationAction
+      )
+      .map { [toPresentationAction] in toPresentationAction.embed(.presented($0)) }
+      ._cancellable(navigationIDPath: navigationIDPath)
+  }
+
+  @inline(never)
+  private func dismissesEphemeral(
+    _ presentationState: PresentationState<Destination.State>, _ action: Base.Action
+  ) -> Bool {
+    guard
+      let destinationState = presentationState.wrappedValue,
+      let ephemeralType = ephemeralType(of: destinationState),
+      case let .some(.presented(destinationAction)) = self.toPresentationAction.extract(from: action)
+    else { return false }
+    return ephemeralType.canSend(destinationAction)
+  }
+
+  @inline(never)
+  private func presentedNavigationIDPath(
+    _ presentationState: PresentationState<Destination.State>
+  ) -> NavigationIDPath? {
+    presentationState.wrappedValue.map(self.navigationIDPath(for:))
+  }
+
+  @inline(never)
+  private func clear(_ state: inout Base.State) {
+    state[keyPath: self.toPresentationState].wrappedValue = nil
+  }
+
+  @inline(never)
+  private func reportMissing(_ action: Base.Action) {
+    reportIssue(
+      """
+      An "ifLet" at "\(self.fileID):\(self.line)" received a presentation action when \
+      destination state was absent. …
+
+        Action:
+          \(debugCaseOutput(action))
+
+      This is generally considered an application logic error, and can happen for a few \
+      reasons:
+
+      • A parent reducer set destination state to "nil" before this reducer ran. This reducer \
+      must run before any other reducer sets destination state to "nil". This ensures that \
+      destination reducers can handle their actions while their state is still present.
+
+      • This action was sent to the store while destination state was "nil". Make sure that \
+      actions for this reducer can only be sent from a store when state is present, or \
+      from effects that start from this reducer. In SwiftUI applications, use a Composable \
+      Architecture view modifier like "sheet(store:…)".
+      """,
+      fileID: fileID,
+      filePath: filePath,
+      line: line,
+      column: column
+    )
+  }
+
+  @inline(never)
+  private func finish(
+    into state: inout Base.State,
+    initialPresentationState: PresentationState<Destination.State>,
+    destinationEffects: Effect<Base.Action>,
+    baseEffects: Effect<Base.Action>
+  ) -> Effect<Base.Action> {
     let presentationIdentityChanged =
       initialPresentationState.presentedID
       != state[keyPath: self.toPresentationState].wrappedValue.map(self.navigationIDPath(for:))
