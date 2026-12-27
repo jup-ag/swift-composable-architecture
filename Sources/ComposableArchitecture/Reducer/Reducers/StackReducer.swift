@@ -502,34 +502,18 @@ public struct _StackReducer<Base: Reducer, Destination: Reducer>: Reducer {
     let destinationEffects: Effect<Base.Action>
     let baseEffects: Effect<Base.Action>
 
-    switch self.toStackAction.extract(from: action) {
-    case let .element(elementID, destinationAction):
-      if state[keyPath: self.toStackState][id: elementID] != nil {
-        let elementNavigationIDPath = self.navigationIDPath(for: elementID)
-        destinationEffects = self.destination
-          .dependency(
-            \.dismiss,
-            DismissEffect { @MainActor in
-              Task._cancel(
-                id: NavigationDismissID(elementID: elementID),
-                navigationID: elementNavigationIDPath
-              )
-            }
-          )
-          .dependency(\.navigationIDPath, elementNavigationIDPath)
-          .reduce(
-            into: &state[keyPath: self.toStackState][id: elementID]!,
-            action: destinationAction
-          )
-          .map { [toStackAction] in toStackAction.embed(.element(id: elementID, action: $0)) }
-          ._cancellable(navigationIDPath: elementNavigationIDPath)
+    switch self.route(action) {
+    case let .element(elementID):
+      if state[keyPath: self.toStackState].ids.contains(elementID) {
+        destinationEffects = self.reduceDestination(
+          into: &state, action: action, elementID: elementID)
       } else {
         reportIssue(
           """
           A "forEach" at "\(self.fileID):\(self.line)" received an action for a missing element. …
 
             Action:
-              \(debugCaseOutput(destinationAction))
+              \(self.debugDestinationAction(action))
 
           This is generally considered an application logic error, and can happen for a few reasons:
 
@@ -580,7 +564,7 @@ public struct _StackReducer<Base: Reducer, Destination: Reducer>: Reducer {
         )
       }
 
-    case let .push(id, element):
+    case let .push(id):
       destinationEffects = .none
       if state[keyPath: self.toStackState].ids.contains(id) {
         reportIssue(
@@ -622,7 +606,7 @@ public struct _StackReducer<Base: Reducer, Destination: Reducer>: Reducer {
           _ = DependencyValues._current.stackElementID.next()
         }
       }
-      state[keyPath: self.toStackState]._dictionary[id] = element
+      self.push(into: &state, action: action)
       baseEffects = self.base.reduce(into: &state, action: action)
 
     case .none:
@@ -667,6 +651,62 @@ public struct _StackReducer<Base: Reducer, Destination: Reducer>: Reducer {
       cancelEffects,
       presentEffects
     )
+  }
+
+  private enum Route {
+    case element(StackElementID)
+    case popFrom(StackElementID)
+    case push(StackElementID)
+  }
+
+  @inline(never)
+  private func route(_ action: Base.Action) -> Route? {
+    switch self.toStackAction.extract(from: action) {
+    case let .element(id, _): return .element(id)
+    case let .popFrom(id): return .popFrom(id)
+    case let .push(id, _): return .push(id)
+    case .none: return nil
+    }
+  }
+
+  @inline(never)
+  private func reduceDestination(
+    into state: inout Base.State, action: Base.Action, elementID: StackElementID
+  ) -> Effect<Base.Action> {
+    guard case let .element(_, destinationAction) = self.toStackAction.extract(from: action)
+    else { return .none }
+    let elementNavigationIDPath = self.navigationIDPath(for: elementID)
+    return self.destination
+      .dependency(
+        \.dismiss,
+        DismissEffect { @MainActor in
+          Task._cancel(
+            id: NavigationDismissID(elementID: elementID),
+            navigationID: elementNavigationIDPath
+          )
+        }
+      )
+      .dependency(\.navigationIDPath, elementNavigationIDPath)
+      .reduce(
+        into: &state[keyPath: self.toStackState][id: elementID]!,
+        action: destinationAction
+      )
+      .map { [toStackAction] in toStackAction.embed(.element(id: elementID, action: $0)) }
+      ._cancellable(navigationIDPath: elementNavigationIDPath)
+  }
+
+  @inline(never)
+  private func push(into state: inout Base.State, action: Base.Action) {
+    guard case let .push(id, element) = self.toStackAction.extract(from: action)
+    else { return }
+    state[keyPath: self.toStackState]._dictionary[id] = element
+  }
+
+  @inline(never)
+  private func debugDestinationAction(_ action: Base.Action) -> String {
+    guard case let .element(_, destinationAction) = self.toStackAction.extract(from: action)
+    else { return "" }
+    return debugCaseOutput(destinationAction)
   }
 
   private func navigationIDPath(for elementID: StackElementID) -> NavigationIDPath {

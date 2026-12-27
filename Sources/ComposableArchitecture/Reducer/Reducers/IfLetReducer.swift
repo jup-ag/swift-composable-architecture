@@ -248,20 +248,12 @@ public struct _IfLetReducer<Parent: Reducer, Child: Reducer>: Reducer {
   ) -> Effect<Parent.Action> {
     let childEffects = self.reduceChild(into: &state, action: action)
 
-    let childIDBefore = state[keyPath: self.toChildState].map {
-      NavigationID(base: $0, keyPath: self.toChildState)
-    }
+    let childIDBefore = self.childID(in: state)
     let parentEffects = self.parent.reduce(into: &state, action: action)
-    let childIDAfter = state[keyPath: self.toChildState].map {
-      NavigationID(base: $0, keyPath: self.toChildState)
-    }
+    let childIDAfter = self.childID(in: state)
 
-    if childIDAfter == childIDBefore,
-      self.toChildAction.extract(from: action) != nil,
-      let childState = state[keyPath: self.toChildState],
-      isEphemeral(childState)
-    {
-      state[keyPath: toChildState] = nil
+    if childIDAfter == childIDBefore, self.dismissesEphemeral(state, action: action) {
+      self.clear(&state)
     }
 
     let childCancelEffects: Effect<Parent.Action>
@@ -278,12 +270,34 @@ public struct _IfLetReducer<Parent: Reducer, Child: Reducer>: Reducer {
     )
   }
 
+  @inline(never)
+  private func childID(in state: Parent.State) -> NavigationID? {
+    state[keyPath: self.toChildState].map {
+      NavigationID(base: $0, keyPath: self.toChildState)
+    }
+  }
+
+  @inline(never)
+  private func dismissesEphemeral(_ state: Parent.State, action: Parent.Action) -> Bool {
+    guard
+      self.toChildAction.extract(from: action) != nil,
+      let childState = state[keyPath: self.toChildState]
+    else { return false }
+    return isEphemeral(childState)
+  }
+
+  @inline(never)
+  private func clear(_ state: inout Parent.State) {
+    state[keyPath: self.toChildState] = nil
+  }
+
+  @inline(never)
   func reduceChild(
     into state: inout Parent.State, action: Parent.Action
   ) -> Effect<Parent.Action> {
     guard let childAction = self.toChildAction.extract(from: action)
     else { return .none }
-    guard state[keyPath: self.toChildState] != nil else {
+    guard let navigationID = self.childID(in: state) else {
       reportIssue(
         """
         An "ifLet" at "\(self.fileID):\(self.line)" received a child action when child state was \
@@ -313,8 +327,6 @@ public struct _IfLetReducer<Parent: Reducer, Child: Reducer>: Reducer {
       )
       return .none
     }
-    let navigationID = NavigationID(
-      base: state[keyPath: self.toChildState]!, keyPath: self.toChildState)
     return self.child
       .dependency(\.navigationIDPath, self.navigationIDPath.appending(navigationID))
       .reduce(into: &state[keyPath: self.toChildState]!, action: childAction)
